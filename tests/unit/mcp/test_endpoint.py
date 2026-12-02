@@ -117,8 +117,25 @@ class TestCaseMCPEndpoint:
     async def test_ping(self, app):
         resp = await self._post(app, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
         assert resp.status_code == 200
-        assert resp.json()["result"] == {"_meta": FLAMA_META}
+        assert resp.json()["result"] == {"resultType": "complete", "_meta": FLAMA_META}
         assert resp.headers[RequestHeaders.PROTOCOL_VERSION_HEADER] == MCPServer.PROTOCOL_VERSION
+
+    @pytest.mark.parametrize(
+        ["method", "params"],
+        (
+            pytest.param("ping", {}, id="ping"),
+            pytest.param("tools/list", {}, id="tools_list"),
+            pytest.param("tools/call", {"name": "add", "arguments": {"a": 1, "b": 2}}, id="tools_call"),
+            pytest.param("resources/list", {}, id="resources_list"),
+            pytest.param("resources/read", {"uri": "config://app"}, id="resources_read"),
+            pytest.param("resources/templates/list", {}, id="resources_templates_list"),
+            pytest.param("prompts/list", {}, id="prompts_list"),
+            pytest.param("prompts/get", {"name": "summarise", "arguments": {"text": "x"}}, id="prompts_get"),
+        ),
+    )
+    async def test_result_type(self, app, method, params):
+        resp = await self._post(app, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        assert resp.json()["result"]["resultType"] == "complete"
 
     @pytest.mark.parametrize(
         ["instructions", "expected_instructions"],
@@ -614,7 +631,7 @@ class TestCaseMCPEndpoint:
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "double", "arguments": {"x": 21}}},
         )
         result = resp.json()["result"]
-        assert "resultType" not in result
+        assert result["resultType"] == "complete"
         assert result["structuredContent"] == 42
 
     async def test_tools_call_elicitation(self, app):
