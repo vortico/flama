@@ -7,8 +7,8 @@ import typing as t
 from flama import _imports
 from flama.http.exceptions import ValidationError
 from flama.resources.exceptions import ResourceFilterInvalid
-from flama.schemas.data_structures import Field, Schema
-from flama.schemas.exceptions import SchemaValidationError
+from flama.schemas.exceptions import PrimitiveError, SchemaValidationError
+from flama.schemas.primitives import Primitive
 
 with _imports.required("sqlalchemy"):
     import sqlalchemy
@@ -83,15 +83,11 @@ class Filter:
     column: t.Any = dataclasses.field(compare=False)
     operators: tuple[Operator, ...]
     name: str = dataclasses.field(init=False)
-    schema: Schema = dataclasses.field(init=False, repr=False, compare=False)
+    primitive: Primitive = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", self.column.name)
-        # Built once here rather than per request, since coercing a value needs nothing that a request
-        # carries, only the type the column holds.
-        object.__setattr__(
-            self, "schema", Schema.build(name="Filter", fields=[Field(self.name, self.column.type.python_type)])
-        )
+        object.__setattr__(self, "primitive", t.cast(Primitive, Primitive.from_type(self.column.type.python_type)))
 
     def clauses(self, values: list[str]) -> list[t.Any]:
         """Read what a request asked of this column into the clauses expressing it.
@@ -150,9 +146,9 @@ class Filter:
 
     def _value(self, raw: str) -> t.Any:
         try:
-            return self.schema.validate({self.name: raw})[self.name]
-        except SchemaValidationError as e:
-            raise ValidationError(errors=e.errors)
+            return self.primitive.parse(raw)
+        except PrimitiveError as e:
+            raise ValidationError(errors=SchemaValidationError({self.name: e.errors}).errors)
 
     def _clause(self, operator: Operator, negated: bool, value: t.Any) -> t.Any:
         clause = operator.clause(self.column, value)
@@ -259,6 +255,6 @@ class Filters:
     def _is_filterable(column: t.Any) -> bool:
         try:
             # Read as a value, since the column type is only known at runtime.
-            return Field.is_http_valid_type(t.cast("type", column.type.python_type) | None)
+            return Primitive.from_type(column.type.python_type) is not None
         except NotImplementedError:  # A column type naming no Python equivalent, as a custom one may not.
             return False

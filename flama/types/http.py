@@ -1,8 +1,5 @@
 import dataclasses
-import datetime
-import decimal
 import typing as t
-import uuid
 
 from flama.url import URL, Path
 
@@ -21,7 +18,6 @@ __all__ = [
     "RequestData",
     "URL",
     "Cookies",
-    "PARAMETERS_TYPES",
 ]
 
 
@@ -62,18 +58,3 @@ class RequestData:
 
 
 class Cookies(dict[str, dict[str, str]]): ...
-
-
-PARAMETERS_TYPES: dict[type, type] = {
-    int: int,
-    float: float,
-    str: str,
-    bool: bool,
-    uuid.UUID: uuid.UUID,
-    decimal.Decimal: decimal.Decimal,
-    datetime.date: datetime.date,
-    datetime.datetime: datetime.datetime,
-    datetime.time: datetime.time,
-    QueryParam: str,
-    PathParam: str,
-}

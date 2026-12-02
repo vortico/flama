@@ -173,6 +173,16 @@ class TestCaseUpgradeV23:
                 id="is_flama_instance",
             ),
             pytest.param(
+                "from flama.types import PARAMETERS_TYPES\n",
+                "the types parameters support are internal",
+                id="parameters_types",
+            ),
+            pytest.param(
+                "from flama.types.http import PARAMETERS_TYPES\n",
+                "the types parameters support are internal",
+                id="parameters_types_from_module",
+            ),
+            pytest.param(
                 "from flama import types\ntypes.is_router_instance(app)\n",
                 "`isinstance(obj, flama.routing.Router)`",
                 id="is_router_instance_through_module",

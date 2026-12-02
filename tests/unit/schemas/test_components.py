@@ -1,10 +1,12 @@
+import typing as t
 from unittest.mock import MagicMock
 
 import pytest
 
 from flama import exceptions, types
-from flama.http import ValidationError
+from flama.http import QueryParams, ValidationError
 from flama.injection.resolver import Parameter
+from flama.schemas import data_structures as ds
 from flama.schemas.components import (
     CompositeParamComponent,
     PrimitiveParamComponent,
@@ -12,53 +14,91 @@ from flama.schemas.components import (
     ValidatedQueryParams,
     ValidatedRequestData,
     ValidatePathParamsComponent,
+    ValidateQueryParamsComponent,
     ValidateRequestDataComponent,
     WebSocketMessageDataComponent,
 )
 
 
+def _route(location: str, parameters: dict[str, t.Any]) -> MagicMock:
+    route = MagicMock()
+    getattr(route.parameters, location).__getitem__ = MagicMock(
+        return_value=ds.Parameters(
+            {
+                name: ds.Parameter(
+                    name=name,
+                    location=ds.ParameterLocation[location],
+                    type=annotation,
+                    required=default is Parameter.empty,
+                    default=default,
+                )
+                for name, (annotation, default) in parameters.items()
+            }
+        )
+    )
+    return route
+
+
 class TestCaseValidatePathParamsComponent:
     @pytest.mark.parametrize(
-        ["path_params", "validate_return", "expected", "exception"],
+        ["path_params", "expected", "exception"],
         [
-            pytest.param(
-                types.PathParams({"id": 1}),
-                {"id": 1},
-                ValidatedPathParams({"id": 1}),
-                None,
-                id="success",
-            ),
+            pytest.param(types.PathParams({"id": "1"}), ValidatedPathParams({"id": 1}), None, id="text"),
+            # A path converter may have read the value already, as its own type.
+            pytest.param(types.PathParams({"id": 1}), ValidatedPathParams({"id": 1}), None, id="converted"),
             pytest.param(
                 types.PathParams({"id": "bad"}),
                 None,
-                None,
-                ValidationError(errors=[types.ErrorDetail(detail="invalid", pointer="#/error")]),
-                id="validation_error",
+                ValidationError(errors=[types.ErrorDetail(detail="Not a valid integer.", pointer="#/id")]),
+                id="invalid",
             ),
         ],
         indirect=["exception"],
     )
-    async def test_resolve(self, path_params, validate_return, expected, exception):
-        component = ValidatePathParamsComponent()
+    async def test_resolve(self, path_params, expected, exception):
         request = MagicMock()
         request.method = "GET"
-        route = MagicMock()
-        field = MagicMock()
-        route.parameters.path.__getitem__ = MagicMock(return_value={"id": MagicMock(field=field)})
-
-        mock_schema = MagicMock()
-        if validate_return is not None:
-            mock_schema.validate.return_value = validate_return
-        else:
-            from flama.schemas import SchemaValidationError
-
-            mock_schema.validate.side_effect = SchemaValidationError(errors=[{"error": "invalid"}])
 
         with exception:
-            from unittest.mock import patch
+            result = await ValidatePathParamsComponent().resolve(
+                request, _route("path", {"id": (int, Parameter.empty)}), path_params
+            )
 
-            with patch("flama.schemas.components.Schema.build", return_value=mock_schema):
-                result = await component.resolve(request, route, path_params)
+            assert result == expected
+
+
+class TestCaseValidateQueryParamsComponent:
+    @pytest.mark.parametrize(
+        ["query", "expected", "exception"],
+        [
+            # A repeated parameter takes every value, any other the last, and undeclared ones are left out.
+            pytest.param(
+                "limit=1&limit=5&ids=1&ids=2&other=x",
+                ValidatedQueryParams({"limit": 5, "ids": [1, 2]}),
+                None,
+                id="parsed",
+            ),
+            pytest.param(
+                "limit=x&ids=1&ids=y",
+                None,
+                ValidationError(
+                    errors=[
+                        types.ErrorDetail(detail="Not a valid integer.", pointer="#/limit"),
+                        types.ErrorDetail(detail="Not a valid integer.", pointer="#/ids/1"),
+                    ]
+                ),
+                id="invalid",
+            ),
+        ],
+        indirect=["exception"],
+    )
+    def test_resolve(self, query, expected, exception):
+        request = MagicMock()
+        request.method = "GET"
+        route = _route("query", {"limit": (int, 10), "ids": (list[int], Parameter.empty)})
+
+        with exception:
+            result = ValidateQueryParamsComponent().resolve(request, route, QueryParams(query))
 
             assert result == expected
 
@@ -99,53 +139,33 @@ class TestCaseValidateRequestDataComponent:
 
 
 class TestCasePrimitiveParamComponent:
-    def test_resolve_from_path(self):
-        component = PrimitiveParamComponent()
-        parameter = Parameter(name="id", annotation=int, default=Parameter.empty)
-        path_params = ValidatedPathParams({"id": 42})
-        query_params = ValidatedQueryParams({})
+    @pytest.mark.parametrize(
+        ["annotation", "result"],
+        [
+            pytest.param(int, True, id="primitive"),
+            pytest.param(list[int] | None, True, id="optional_list"),
+            pytest.param(dict[str, int], False, id="mapping"),
+        ],
+    )
+    def test_can_handle_parameter(self, annotation, result):
+        assert PrimitiveParamComponent().can_handle_parameter(Parameter(name="foo", annotation=annotation)) is result
 
-        mock_schema = MagicMock()
-        mock_schema.validate.return_value = {"id": 42}
+    @pytest.mark.parametrize(
+        ["parameter", "path_params", "query_params", "expected"],
+        [
+            pytest.param(Parameter(name="id", annotation=int), {"id": 42}, {}, 42, id="path"),
+            pytest.param(
+                Parameter(name="q", annotation=str, default="default"), {}, {"q": "search"}, "search", id="query"
+            ),
+            pytest.param(Parameter(name="q", annotation=str, default="fallback"), {}, {}, "fallback", id="default"),
+        ],
+    )
+    def test_resolve(self, parameter, path_params, query_params, expected):
+        result = PrimitiveParamComponent().resolve(
+            parameter, ValidatedPathParams(path_params), ValidatedQueryParams(query_params)
+        )
 
-        from unittest.mock import patch
-
-        with patch("flama.schemas.components.Schema.build", return_value=mock_schema):
-            result = component.resolve(parameter, path_params, query_params)
-
-        assert result == 42
-
-    def test_resolve_from_query(self):
-        component = PrimitiveParamComponent()
-        parameter = Parameter(name="q", annotation=str, default="default")
-        path_params = ValidatedPathParams({})
-        query_params = ValidatedQueryParams({"q": "search"})
-
-        mock_schema = MagicMock()
-        mock_schema.validate.return_value = {"q": "search"}
-
-        from unittest.mock import patch
-
-        with patch("flama.schemas.components.Schema.build", return_value=mock_schema):
-            result = component.resolve(parameter, path_params, query_params)
-
-        assert result == "search"
-
-    def test_resolve_default(self):
-        component = PrimitiveParamComponent()
-        parameter = Parameter(name="missing", annotation=str, default="fallback")
-        path_params = ValidatedPathParams({})
-        query_params = ValidatedQueryParams({})
-
-        mock_schema = MagicMock()
-        mock_schema.validate.return_value = {}
-
-        from unittest.mock import patch
-
-        with patch("flama.schemas.components.Schema.build", return_value=mock_schema):
-            result = component.resolve(parameter, path_params, query_params)
-
-        assert result == "fallback"
+        assert result == expected
 
 
 class TestCaseCompositeParamComponent:

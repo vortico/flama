@@ -4,8 +4,8 @@ from flama import codecs, exceptions, http, routing, types
 from flama.http.data_structures import QueryParams, UploadFile
 from flama.injection import Component, Components
 from flama.injection.resolver import Parameter
-from flama.schemas.data_structures import Field, Schema
 from flama.schemas.exceptions import SchemaValidationError
+from flama.schemas.primitives import Primitive
 
 __all__ = [
     "ValidatedPathParams",
@@ -84,11 +84,11 @@ class ValidatePathParamsComponent(Component):
     async def resolve(
         self, request: http.Request, route: routing.BaseRoute, path_params: types.PathParams
     ) -> ValidatedPathParams:
-        fields = [p.field for p in route.parameters.path[request.method].values() if p.field is not None]
+        # A path converter may already have read a value as its own type, which is read again as text.
+        values = {k: v if isinstance(v, str) else str(v) for k, v in path_params.items()}
 
         try:
-            validated = Schema.build(name="ValidationSchema", fields=fields).validate(path_params)
-            return ValidatedPathParams({k: v for k, v in path_params.items() if k in validated})
+            return ValidatedPathParams(route.parameters.path[request.method].parse(values))
         except SchemaValidationError as exc:
             raise http.ValidationError(errors=exc.errors)
 
@@ -98,19 +98,16 @@ class ValidateQueryParamsComponent(Component):
         self, request: http.Request, route: routing.BaseRoute, query_params: QueryParams
     ) -> ValidatedQueryParams:
         parameters = route.parameters.query[request.method]
-        fields = [p.field for p in parameters.values() if p.field is not None]
         # A query string expresses a collection by repeating a name, so a list-valued parameter takes
         # every value sent under its own, even when only one was. Any other parameter keeps the last.
         values: dict[str, str | list[str]] = {
-            name: query_params.get_values(name)
-            if (parameter := parameters.get(name)) is not None and parameter.multiple
-            else query_params[name]
-            for name in query_params
+            name: query_params.get_values(name) if parameter.multiple else query_params[name]
+            for name, parameter in parameters.items()
+            if name in query_params
         }
 
         try:
-            validated = Schema.build(name="ValidationSchema", fields=fields).validate(values)
-            return ValidatedQueryParams({k: v for k, v in values.items() if k in validated})
+            return ValidatedQueryParams(parameters.parse(values))
         except SchemaValidationError as exc:
             raise http.ValidationError(errors=exc.errors)
 
@@ -132,27 +129,21 @@ class ValidateRequestDataComponent(Component):
 
 class PrimitiveParamComponent(Component):
     def can_handle_parameter(self, parameter: Parameter):
-        return Field.is_http_valid_type(parameter.annotation)
+        return Primitive.from_type(parameter.annotation) is not None
 
     def resolve(self, parameter: Parameter, path_params: ValidatedPathParams, query_params: ValidatedQueryParams):
-        params = path_params if (parameter.name in path_params) else query_params
+        if parameter.name in path_params:
+            return path_params[parameter.name]
 
-        try:
-            params = Schema.build(name="ValidationSchema", fields=[Field.from_parameter(parameter)]).validate(params)
-        except SchemaValidationError as exc:  # pragma: no cover # safety net, just should not happen
-            raise http.ValidationError(errors=exc.errors)
+        if parameter.name in query_params:
+            return query_params[parameter.name]
 
-        value = params.get(parameter.name, parameter.default)
+        if parameter.default is Parameter.empty:  # pragma: no cover # safety net, just should not happen
+            raise http.ValidationError(
+                errors=SchemaValidationError({parameter.name: ["Missing required parameter."]}).errors
+            )
 
-        # Repeated values are validated as a list, whatever collection the parameter is annotated with.
-        if isinstance(value, list) and (origin := types.Annotation(parameter.annotation).origin) in (
-            set,
-            frozenset,
-            tuple,
-        ):
-            return origin(value)
-
-        return value
+        return parameter.default
 
 
 class CompositeParamComponent(Component):

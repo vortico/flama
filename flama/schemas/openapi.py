@@ -8,6 +8,7 @@ from collections import defaultdict
 import yaml
 
 from flama import routing, types, url
+from flama.injection.resolver import Parameter as InjectionParameter
 from flama.schemas import data_structures as ds
 from flama.schemas.libs._libraries import libraries
 from flama.schemas.registry import SchemaInfo, SchemaRegistry
@@ -700,9 +701,15 @@ class SchemaGenerator:
         return [
             Parameter(
                 schema=Schema(
-                    {**parameter.field.json_schema, "uniqueItems": True}
-                    if types.Annotation(parameter.type).origin in (set, frozenset)
-                    else parameter.field.json_schema
+                    {
+                        **primitive.json_schema(),
+                        # A default of nothing is not documented, since a request cannot carry it.
+                        **(
+                            {"default": primitive.dump(parameter.default)}
+                            if parameter.default is not InjectionParameter.empty and parameter.default is not None
+                            else {}
+                        ),
+                    }
                 ),
                 name=parameter.name,
                 in_=parameter.location.name,
@@ -723,7 +730,7 @@ class SchemaGenerator:
                 },
             )
             for parameter in itertools.chain(endpoint.query_parameters.values(), endpoint.path_parameters.values())
-            if parameter.field is not None
+            if (primitive := parameter.primitive) is not None
         ]
 
     def _build_endpoint_body(self, endpoint: EndpointInfo, metadata: dict[str, t.Any]) -> RequestBody | None:

@@ -4,7 +4,8 @@ import typing as t
 from flama import exceptions, types
 from flama.http.data_structures import UploadFile
 from flama.injection.resolver import Return
-from flama.schemas.data_structures import Field, Parameter, Parameters
+from flama.schemas.data_structures import Parameter, Parameters
+from flama.schemas.primitives import Primitive
 
 if t.TYPE_CHECKING:
     from flama.injection.resolver import Parameter as InjectionParameter
@@ -53,18 +54,22 @@ class ParametersDescriptor:
     @property
     def query(self) -> dict[str, Parameters]:
         return {
-            method: {
-                p.name: Parameter.build("query", p)
-                for p in parameters
-                if Field.is_http_valid_type(p.annotation) and p.name not in self._route.path.parameters
-            }
+            method: Parameters(
+                {
+                    p.name: Parameter.build("query", p)
+                    for p in parameters
+                    if Primitive.from_type(p.annotation) is not None and p.name not in self._route.path.parameters
+                }
+            )
             for method, parameters in self._parameters.items()
         }
 
     @property
     def path(self) -> dict[str, Parameters]:
         return {
-            method: {p.name: Parameter.build("path", p) for p in parameters if p.name in self._route.path.parameters}
+            method: Parameters(
+                {p.name: Parameter.build("path", p) for p in parameters if p.name in self._route.path.parameters}
+            )
             for method, parameters in self._parameters.items()
         }
 
@@ -77,7 +82,8 @@ class ParametersDescriptor:
                     for p in parameters
                     if (
                         types.is_schema(p.annotation)
-                        or t.get_origin(p.annotation) == list
+                        # A list a query string can carry is a query parameter.
+                        or (t.get_origin(p.annotation) == list and Primitive.from_type(p.annotation) is None)
                         or p.annotation is UploadFile
                     )
                     and p.name not in self._route.path.parameters

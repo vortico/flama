@@ -8,7 +8,9 @@ from flama import _compat, types
 from flama.http.data_structures import UploadFile
 from flama.http.responses.response import Response, StreamingResponse
 from flama.injection.resolver import Parameter as InjectionParameter
+from flama.schemas.exceptions import PrimitiveError, SchemaValidationError
 from flama.schemas.libs._libraries import libraries
+from flama.schemas.primitives import Primitive
 from flama.types.schemas import SchemaPayload
 
 if t.TYPE_CHECKING:
@@ -95,25 +97,6 @@ class Field:
     @classmethod
     def is_field(cls, obj: t.Any) -> bool:
         return libraries.of(obj, "field") is not None
-
-    @classmethod
-    def is_http_valid_type(cls, type_: t.Any) -> bool:
-        """Whether a type can be carried by a query or path parameter.
-
-        An optional or repeated parameter is described by the type it wraps, so both are unwrapped down to the
-        type actually travelling on the wire. An enum qualifies wherever a primitive does, being a string
-        constrained to the set of its values.
-
-        :param type_: Annotation to check, which a union or a subscription makes something other than a type.
-        :return: True if a parameter of this type can be read from a request.
-        """
-        carried = types.Annotation(type_).element
-
-        # Anything still generic once the list is unwrapped names no single value, so nothing can carry it.
-        if t.get_origin(carried) is not None:
-            return False
-
-        return carried in types.PARAMETERS_TYPES or (inspect.isclass(carried) and issubclass(carried, enum.Enum))
 
     @property
     def json_schema(self) -> types.JSONSchema:
@@ -320,10 +303,11 @@ class Parameter:
     default: t.Any = InjectionParameter.empty
     nullable: bool = dataclasses.field(init=False)
     multiple: bool = dataclasses.field(init=False)
-    # At most one of these is set: a parameter is described by a schema or by a single field, or not at all when
-    # it is a response that no schema describes.
+    # At most one of these is set: a path or query parameter is described by its primitive, any other by a schema or
+    # by a single field, or not at all when it is a response that no schema describes.
     schema: "Schema | None" = dataclasses.field(hash=False, init=False, compare=False)
     field: "Field | None" = dataclasses.field(hash=False, init=False, compare=False)
+    primitive: "Primitive | None" = dataclasses.field(hash=False, init=False, compare=False)
     response: "type[Response] | None" = dataclasses.field(hash=False, init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -333,6 +317,7 @@ class Parameter:
 
         origin = t.get_origin(self.type) or self.type
         response = origin if inspect.isclass(origin) and issubclass(origin, Response) else None
+        primitive = None
         # An output of any value, or a response of one of several kinds, carries a payload that is not described.
         undescribed = self.location == ParameterLocation.response and (
             self.type is t.Any
@@ -354,6 +339,8 @@ class Parameter:
             except ValueError:
                 schema = Schema(schema=None)
             field = None
+        elif self.location in (ParameterLocation.path, ParameterLocation.query):
+            schema, field, primitive = None, None, Primitive.from_type(self.type)
         else:
             try:
                 schema = Schema.from_type(self.type)
@@ -380,6 +367,7 @@ class Parameter:
 
         object.__setattr__(self, "schema", schema)
         object.__setattr__(self, "field", field)
+        object.__setattr__(self, "primitive", primitive)
         object.__setattr__(self, "response", response)
         object.__setattr__(self, "multiple", payload.is_multiple)
 
@@ -456,4 +444,31 @@ class Parameter:
         return cls(name=parameter.name, location=ParameterLocation.response, type=parameter.annotation)
 
 
-Parameters = dict[str, Parameter]
+class Parameters(dict[str, Parameter]):
+    """Path or query parameters, by name."""
+
+    def parse(self, values: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
+        """Read the values a request carries for these parameters into the values they hold.
+
+        :param values: Values the request carries, by parameter name.
+        :return: Values the parameters hold, for those the request carries.
+        :raises SchemaValidationError: If a required parameter is missing, or a parameter cannot hold its value.
+        """
+        result, errors = {}, {}
+
+        for name, parameter in self.items():
+            if name not in values:
+                if parameter.required:
+                    errors[name] = ["Missing required parameter."]
+            elif parameter.primitive is None:
+                result[name] = values[name]
+            else:
+                try:
+                    result[name] = parameter.primitive.parse(values[name])
+                except PrimitiveError as e:
+                    errors[name] = e.errors
+
+        if errors:
+            raise SchemaValidationError(errors)
+
+        return result

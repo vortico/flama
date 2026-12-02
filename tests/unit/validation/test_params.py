@@ -4,7 +4,10 @@ import enum
 
 import pytest
 
+from flama import Flama
+from flama.client import Client
 from flama.injection.exceptions import ComponentNotFound
+from flama.schemas.libs._libraries import Libraries
 
 
 class _Colour(enum.Enum):
@@ -259,13 +262,63 @@ class TestCaseParamsValidation:
         response = await client.get(url)
         assert response.json() == {"param": None}
 
-    async def test_wrong_query_param(self, client):
-        response = await client.get("/int-query-param/?param=foo")
-        assert response.status_code == 400
+    @pytest.mark.parametrize(
+        ["url", "errors"],
+        [
+            pytest.param(
+                "/int-query-param/?param=foo",
+                [{"detail": "Not a valid integer.", "pointer": "#/param"}],
+                id="int-query-param",
+            ),
+            pytest.param(
+                "/int-path-param/foo/",
+                [{"detail": "Not a valid integer.", "pointer": "#/param"}],
+                id="int-path-param",
+            ),
+            pytest.param(
+                "/float-query-param/?param=nan",
+                [{"detail": "Not a valid number.", "pointer": "#/param"}],
+                id="float-query-param",
+            ),
+            pytest.param(
+                "/bool-query-param/?param=maybe",
+                [{"detail": "Not a valid boolean.", "pointer": "#/param"}],
+                id="bool-query-param",
+            ),
+            pytest.param(
+                "/date-path-param/26-11-2026/",
+                [{"detail": "Not a valid date, expected ISO 8601.", "pointer": "#/param"}],
+                id="date-path-param",
+            ),
+            pytest.param(
+                "/int-query-param/",
+                [{"detail": "Missing required parameter.", "pointer": "#/param"}],
+                id="missing-query-param",
+            ),
+        ],
+    )
+    async def test_wrong_param(self, client, url, errors):
+        response = await client.get(url)
 
-    async def test_wrong_path_param(self, client):
-        response = await client.get("/int-path-param/foo/")
         assert response.status_code == 400
+        assert response.json()["errors"] == errors
+
+    @pytest.mark.parametrize(
+        ["value", "expected"],
+        [
+            pytest.param("Yes", True, id="yes"),
+            pytest.param("on", True, id="on"),
+            pytest.param("1", True, id="one"),
+            pytest.param("OFF", False, id="off"),
+            pytest.param("no", False, id="no"),
+            pytest.param("0", False, id="zero"),
+        ],
+    )
+    async def test_bool_query_param_spellings(self, client, value, expected):
+        response = await client.get("/bool-query-param/", params={"param": value})
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {"param": expected}
 
     async def test_no_type_param(self, client):
         with pytest.raises(ComponentNotFound, match="No component able to handle parameter 'foo' for function 'empty'"):
@@ -342,9 +395,12 @@ class TestCaseListQueryParamsValidation:
         ],
     )
     def test_collection_query_param_schema(self, app, path, schema):
-        (parameter,) = app.schema.schema["paths"][path]["get"]["parameters"]
+        operation = app.schema.schema["paths"][path]["get"]
+        (parameter,) = operation["parameters"]
 
-        assert {k: v for k, v in parameter["schema"].items() if k != "title"} == schema
+        assert parameter["schema"] == schema
+        # A collection a query string carries is a query parameter, never the body of the request.
+        assert "requestBody" not in operation
 
     @pytest.mark.parametrize(
         ["query", "expected"],
@@ -404,6 +460,54 @@ class TestCaseListQueryParamsValidation:
 
         assert response.status_code == 200, response.text
         assert response.json() == {"param": expected}
+
+    async def test_list_query_param_invalid_items(self, client):
+        response = await client.get("/list-query-param/?param=1&param=x&param=3&param=y")
+
+        assert response.status_code == 400
+        assert response.json()["errors"] == [
+            {"detail": "Not a valid integer.", "pointer": "#/param/1"},
+            {"detail": "Not a valid integer.", "pointer": "#/param/3"},
+        ]
+
+
+class TestCaseParamsValidationWithoutSchemaLibrary:
+    """Parameters are read by Flama itself, so an application needs no schema library to declare them."""
+
+    @pytest.fixture(scope="function")
+    def app(self, monkeypatch):
+        monkeypatch.setattr(Libraries, "ORDER", ())
+        app = Flama(schema=None, docs=None)
+
+        @app.route("/items/{id}/")
+        def item(id: int, since: datetime.date, tags: list[str] | None = None, active: bool = True):
+            return {"id": id, "since": since.isoformat(), "tags": tags, "active": active}
+
+        return app
+
+    @pytest.mark.parametrize(
+        ["url", "status_code", "expected"],
+        [
+            pytest.param(
+                "/items/3/?since=2026-11-26&tags=a&tags=b&active=no",
+                200,
+                {"id": 3, "since": "2026-11-26", "tags": ["a", "b"], "active": False},
+                id="valid",
+            ),
+            pytest.param(
+                "/items/3/?since=yesterday",
+                400,
+                [{"detail": "Not a valid date, expected ISO 8601.", "pointer": "#/since"}],
+                id="invalid",
+            ),
+        ],
+    )
+    async def test_params(self, app, url, status_code, expected):
+        async with Client(app=app) as client:
+            response = await client.get(url)
+
+        assert response.status_code == status_code, response.text
+        assert (response.json() if status_code == 200 else response.json()["errors"]) == expected
 
 
 class TestCaseEnumParamsValidation:

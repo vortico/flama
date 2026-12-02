@@ -22,7 +22,6 @@ from flama.types.endpoints import (
 from flama.types.errors import ErrorDetail
 from flama.types.http import (
     ALL_METHODS,
-    PARAMETERS_TYPES,
     URL,
     Body,
     Cookies,
@@ -115,7 +114,6 @@ __all__ = [
     "RequestData",
     "URL",
     "Cookies",
-    "PARAMETERS_TYPES",
     "JSONField",
     "JSONSchema",
     "JSONRPCEnvelope",

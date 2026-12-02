@@ -1,9 +1,5 @@
-import datetime
-import decimal
-import enum
 import functools
 import typing as t
-import uuid
 from copy import deepcopy
 from unittest.mock import Mock, PropertyMock, call, patch
 
@@ -12,16 +8,13 @@ import pytest
 from flama import types
 from flama.http import JSONResponse, ServerSentEventResponse
 from flama.injection import Parameter as InjectionParameter
-from flama.schemas.data_structures import Field, Parameter, ParameterLocation, Schema
+from flama.schemas.data_structures import Field, Parameter, ParameterLocation, Parameters, Schema
+from flama.schemas.exceptions import SchemaValidationError
 from flama.schemas.libs._libraries import Libraries, libraries
+from flama.schemas.primitives import Integer, Optional
 from tests._utils import assert_recursive_contains
 
 Unknown = t.NewType("Unknown", None)
-
-
-class _Colour(enum.Enum):
-    red = "red"
-    blue = "blue"
 
 
 class TestCaseField:
@@ -114,46 +107,6 @@ class TestCaseField:
 
         assert field.library is libraries[library or schema_library]
         assert field.library.adapter.is_field(field.field)
-
-    @pytest.mark.parametrize(
-        ["type_", "result"],
-        (
-            pytest.param(int, True, id="int"),
-            pytest.param(float, True, id="float"),
-            pytest.param(str, True, id="str"),
-            pytest.param(bool, True, id="bool"),
-            pytest.param(uuid.UUID, True, id="uuid"),
-            pytest.param(decimal.Decimal, True, id="decimal"),
-            pytest.param(datetime.date, True, id="date"),
-            pytest.param(datetime.time, True, id="date"),
-            pytest.param(datetime.datetime, True, id="datetime"),
-            pytest.param(types.QueryParam, True, id="query_param"),
-            pytest.param(types.PathParam, True, id="path_param"),
-            pytest.param(int | None, True, id="nullable"),
-            pytest.param(list[int], True, id="list"),
-            pytest.param(set[int], True, id="set"),
-            pytest.param(frozenset[str], True, id="frozenset"),
-            pytest.param(tuple[int, ...], True, id="tuple_of_any_length"),
-            # Each item of a fixed-length tuple has its own type, which a repeated query value cannot carry.
-            pytest.param(tuple[int, str], False, id="tuple_of_fixed_length"),
-            # An enum is a string constrained to its values, so it qualifies wherever a primitive does.
-            pytest.param(_Colour, True, id="enum"),
-            pytest.param(_Colour | None, True, id="nullable_enum"),
-            pytest.param(list[_Colour], True, id="list_of_enum"),
-            pytest.param(list[int] | None, True, id="nullable_list"),
-            pytest.param(list[_Colour] | None, True, id="nullable_list_of_enum"),
-            # The same type however it is spelled, so where `None` sits in the union cannot matter.
-            pytest.param(None | int, True, id="nullable_reversed"),
-            pytest.param(None | list[int], True, id="nullable_list_reversed"),
-            # A union still naming several types once `None` is out describes no single value.
-            pytest.param(int | str | None, False, id="nullable_union_of_two_types"),
-            pytest.param(Mock, False, id="not_valid"),
-            pytest.param(dict[str, int], False, id="mapping"),
-            pytest.param(int | str, False, id="union_of_two_types"),
-        ),
-    )
-    def test_is_http_valid_type(self, type_, result):
-        assert Field.is_http_valid_type(type_) == result
 
     def test_json_schema(self):
         field = Field("foo", int)
@@ -566,36 +519,63 @@ class TestCaseParameter:
         assert Parameter.build(type_, parameter) == result
 
     @pytest.mark.parametrize(
-        ["location", "annotation", "schema", "field"],
+        ["location", "annotation", "schema", "field", "primitive"],
         (
             pytest.param(
-                ParameterLocation.response, lambda s: types.Schema[s], lambda s: Schema(schema=s), False, id="schema"
+                ParameterLocation.response,
+                lambda s: types.Schema[s],
+                lambda s: Schema(schema=s),
+                False,
+                None,
+                id="schema",
             ),
             pytest.param(
-                ParameterLocation.response, lambda s: JSONResponse, lambda s: Schema(schema=None), False, id="response"
+                ParameterLocation.response,
+                lambda s: JSONResponse,
+                lambda s: Schema(schema=None),
+                False,
+                None,
+                id="response",
             ),
-            pytest.param(ParameterLocation.response, lambda s: None, lambda s: Schema(schema=None), False, id="none"),
-            pytest.param(ParameterLocation.response, lambda s: t.Any, lambda s: Schema(schema=None), False, id="any"),
+            pytest.param(
+                ParameterLocation.response, lambda s: None, lambda s: Schema(schema=None), False, None, id="none"
+            ),
+            pytest.param(
+                ParameterLocation.response, lambda s: t.Any, lambda s: Schema(schema=None), False, None, id="any"
+            ),
             pytest.param(
                 ParameterLocation.response,
                 lambda s: JSONResponse | ServerSentEventResponse,
                 lambda s: Schema(schema=None),
                 False,
+                None,
                 id="union_of_responses",
             ),
             # A route returns nothing a schema does not describe, so such a response is described by neither.
-            pytest.param(ParameterLocation.response, lambda s: int, lambda s: None, False, id="primitive"),
+            pytest.param(ParameterLocation.response, lambda s: int, lambda s: None, False, None, id="primitive"),
             pytest.param(
-                ParameterLocation.response, lambda s: JSONResponse | None, lambda s: None, False, id="optional_response"
+                ParameterLocation.response,
+                lambda s: JSONResponse | None,
+                lambda s: None,
+                False,
+                None,
+                id="optional_response",
             ),
-            pytest.param(ParameterLocation.query, lambda s: int, lambda s: None, True, id="query_primitive"),
+            # A path or query parameter is described by its type, needing no schema library.
+            pytest.param(ParameterLocation.query, lambda s: int, lambda s: None, False, Integer(), id="query"),
+            pytest.param(
+                ParameterLocation.path, lambda s: int | None, lambda s: None, False, Optional(Integer()), id="path"
+            ),
+            pytest.param(ParameterLocation.query, lambda s: dict, lambda s: None, False, None, id="query_unsupported"),
+            pytest.param(ParameterLocation.body, lambda s: int, lambda s: None, True, None, id="body_primitive"),
         ),
     )
-    def test_init(self, foo_schema, location, annotation, schema, field):
+    def test_init(self, foo_schema, location, annotation, schema, field, primitive):
         parameter = Parameter(name="foo", location=location, type=annotation(foo_schema.schema))
 
         assert parameter.schema == schema(foo_schema.schema)
         assert (parameter.field is not None) is field
+        assert parameter.primitive == primitive
 
     @pytest.mark.parametrize(
         ["annotation", "multiple"],
@@ -615,3 +595,75 @@ class TestCaseParameter:
         parameter = Parameter(name="foo", location=ParameterLocation.response, type=annotation(foo_schema.schema))
 
         assert parameter.multiple is multiple
+
+
+class TestCaseParameters:
+    @pytest.fixture(scope="function")
+    def parameters(self):
+        return Parameters(
+            {
+                name: Parameter(
+                    name=name,
+                    location=ParameterLocation.query,
+                    type=type_,
+                    required=default is InjectionParameter.empty,
+                    default=default,
+                )
+                for name, type_, default in (
+                    ("limit", int, 10),
+                    ("ids", list[int], InjectionParameter.empty),
+                    ("raw", dict, None),
+                    ("a/b", int, None),
+                    ("msg", int, None),
+                    ("type", int, None),
+                )
+            }
+        )
+
+    @pytest.mark.parametrize(
+        ["values", "expected", "errors"],
+        (
+            pytest.param(
+                {"limit": "5", "ids": ["1", "2"], "other": "x"}, {"limit": 5, "ids": [1, 2]}, None, id="parsed"
+            ),
+            pytest.param({"ids": ["1"]}, {"ids": [1]}, None, id="optional_missing"),
+            # A type no request can carry is not read, so the value is kept as the request holds it.
+            pytest.param({"ids": ["1"], "raw": "foo"}, {"ids": [1], "raw": "foo"}, None, id="unsupported_type"),
+            pytest.param(
+                {"limit": "x", "ids": ["1", "y"]},
+                None,
+                [
+                    types.ErrorDetail(detail="Not a valid integer.", pointer="#/limit"),
+                    types.ErrorDetail(detail="Not a valid integer.", pointer="#/ids/1"),
+                ],
+                id="invalid",
+            ),
+            pytest.param(
+                {}, None, [types.ErrorDetail(detail="Missing required parameter.", pointer="#/ids")], id="missing"
+            ),
+            pytest.param(
+                {"ids": ["1"], "a/b": "x"},
+                None,
+                [types.ErrorDetail(detail="Not a valid integer.", pointer="#/a~1b")],
+                id="escaped_pointer",
+            ),
+            # Parameters named like the members of a pydantic error are still reported as parameters.
+            pytest.param(
+                {"ids": ["1"], "msg": "x", "type": "y"},
+                None,
+                [
+                    types.ErrorDetail(detail="Not a valid integer.", pointer="#/msg"),
+                    types.ErrorDetail(detail="Not a valid integer.", pointer="#/type"),
+                ],
+                id="named_like_pydantic_error",
+            ),
+        ),
+    )
+    def test_parse(self, parameters, values, expected, errors):
+        if errors is None:
+            assert parameters.parse(values) == expected
+        else:
+            with pytest.raises(SchemaValidationError) as excinfo:
+                parameters.parse(values)
+
+            assert excinfo.value.errors == errors

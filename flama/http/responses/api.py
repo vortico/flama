@@ -4,6 +4,7 @@ import os
 import typing as t
 
 from flama import schemas, types
+from flama.exceptions import DependencyNotInstalled
 from flama.http.exceptions import HTTPException, SerializationError
 from flama.http.responses.json import JSONResponse
 from flama.schemas.libs._libraries import libraries
@@ -87,6 +88,12 @@ class APIErrorResponse(APIResponse):
         if reserved := HTTPException.MEMBERS & set(extensions or {}):
             raise ValueError(f"Extension members cannot be named after members of the problem: {sorted(reserved)}")
 
+        # The schema only documents the problem, which is rendered without it, so no schema library is needed.
+        try:
+            schema = libraries.default.schemas.core.APIError
+        except DependencyNotInstalled:
+            schema = None
+
         phrase = stdlib_http.HTTPStatus(status_code).phrase
         super().__init__(
             {
@@ -98,7 +105,7 @@ class APIErrorResponse(APIResponse):
                 **({"errors": [dataclasses.asdict(x) for x in errors]} if errors else {}),
                 **(extensions or {}),
             },
-            schema=libraries.default.schemas.core.APIError,
+            schema=schema,
             status_code=status_code,
             headers=headers,
             background=background,

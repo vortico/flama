@@ -2,7 +2,7 @@ import typing as t
 
 from flama import types
 
-__all__ = ["SchemaError", "SchemaParseError", "SchemaValidationError", "SchemaGenerationError"]
+__all__ = ["SchemaError", "SchemaParseError", "SchemaValidationError", "SchemaGenerationError", "PrimitiveError"]
 
 
 class SchemaError(Exception):
@@ -59,3 +59,15 @@ class SchemaValidationError(SchemaError):
 
 class SchemaGenerationError(Exception):
     pass
+
+
+class PrimitiveError(ValueError):
+    """A value a primitive cannot parse.
+
+    :param errors: Why the value is not valid, or why each value nested in it is not, by its key in the value.
+    """
+
+    def __init__(self, errors: "str | dict[str, t.Any]") -> None:
+        super().__init__(errors)
+        # Messages are held in lists, so values named like a pydantic error's members are never read as one.
+        self.errors: list[str] | dict[str, t.Any] = [errors] if isinstance(errors, str) else errors

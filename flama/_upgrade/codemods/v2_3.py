@@ -139,6 +139,11 @@ V2_3 = Migration(
             )
             for target in (Member(Symbol("flama", "schemas"), name), Symbol("flama.schemas", name))
         ),
+        # Path and query parameters are read by Flama itself, which keeps the types it supports to itself.
+        *(
+            Flag(Symbol(module, "PARAMETERS_TYPES"), "was removed; the types parameters support are internal")
+            for module in ("flama.types", "flama.types.http")
+        ),
         # Type checks on applications and routers are plain `isinstance` checks.
         *(
             Flag(Call(Symbol(module, name)), f"was removed; use `isinstance(obj, {replacement})` instead")
