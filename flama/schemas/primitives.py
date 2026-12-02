@@ -24,7 +24,9 @@ __all__ = [
     "Date",
     "Time",
     "DateTime",
+    "Choice",
     "Enum",
+    "Literal",
     "Optional",
     "Repeated",
 ]
@@ -37,20 +39,22 @@ class Primitive(abc.ABC):
     def from_type(cls, annotation: t.Any) -> "Primitive | None":
         """The primitive of a parameter annotated so, when a path or a query string can carry it.
 
-        An optional or repeated parameter is the primitive it wraps, which must be a single value, a primitive type
-        or an enum.
+        An optional or repeated parameter is the primitive it wraps, which must be a single value, a primitive type,
+        an enum or a literal type.
 
         :param annotation: Annotation of the parameter.
         :return: The primitive of the parameter, or ``None`` if a request cannot carry it.
         """
         view = types.Annotation(annotation)
         element = view.element
+        result: Primitive | None
 
-        # Anything still generic once a collection is unwrapped names no single value.
-        if t.get_origin(element) is not None or not inspect.isclass(element):
+        if t.get_origin(element) is t.Literal:
+            result = Literal(t.get_args(element))
+        # Anything else still generic once a collection is unwrapped names no single value.
+        elif t.get_origin(element) is not None or not inspect.isclass(element):
             return None
-
-        if (result := _SCALARS.get(element)) is None:
+        elif (result := _SCALARS.get(element)) is None:
             if not issubclass(element, enum.Enum):
                 return None
 
@@ -238,25 +242,27 @@ class DateTime(Scalar):
         return value.isoformat()
 
 
-@dataclasses.dataclass(frozen=True)
-class Enum(Primitive):
-    """A member of an enum, named by the text of its value.
+class Choice(Primitive):
+    """One of a set of values, named by its text."""
 
-    :param enum: Enum the member belongs to.
-    """
+    @property
+    @abc.abstractmethod
+    def choices(self) -> dict[str, t.Any]:
+        """The values to choose from, by the text naming each.
 
-    enum: type[enum.Enum]
+        :return: The values, by their text.
+        """
+        ...
 
-    def parse(self, value: str) -> enum.Enum:
-        for member in self.enum:
-            if str(member.value) == value:
-                return member
-
-        expected = ", ".join(f"'{x.value}'" for x in self.enum)
-        raise PrimitiveError(f"Not a valid choice, expected one of: {expected}.")
+    def parse(self, value: str) -> t.Any:
+        try:
+            return self.choices[value]
+        except KeyError:
+            expected = ", ".join(f"'{x}'" for x in self.choices)
+            raise PrimitiveError(f"Not a valid choice, expected one of: {expected}.") from None
 
     def json_schema(self) -> types.JSONSchema:
-        values = [x.value for x in self.enum]
+        values = [self.dump(x) for x in self.choices.values()]
 
         if all(isinstance(x, str) for x in values):
             return {"type": "string", "enum": values}
@@ -266,8 +272,36 @@ class Enum(Primitive):
 
         return {"enum": values}
 
+
+@dataclasses.dataclass(frozen=True)
+class Enum(Choice):
+    """A member of an enum, named by the text of its value.
+
+    :param enum: Enum the member belongs to.
+    """
+
+    enum: type[enum.Enum]
+
+    @property
+    def choices(self) -> dict[str, enum.Enum]:
+        return {str(x.value): x for x in self.enum}
+
     def dump(self, value: enum.Enum) -> types.JSONField:
         return value.value
+
+
+@dataclasses.dataclass(frozen=True)
+class Literal(Choice):
+    """One of the values of a literal type, named by its text.
+
+    :param values: Values the literal type admits.
+    """
+
+    values: tuple[t.Any, ...]
+
+    @property
+    def choices(self) -> dict[str, t.Any]:
+        return {str(x): x for x in self.values}
 
 
 @dataclasses.dataclass(frozen=True)

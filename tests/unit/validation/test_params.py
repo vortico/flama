@@ -1,6 +1,7 @@
 import datetime
 import decimal
 import enum
+import typing as t
 
 import pytest
 
@@ -551,3 +552,93 @@ class TestCaseEnumParamsValidation:
 
         if expected is not None:
             assert response.json() == expected
+
+
+class TestCaseLiteralParamsValidation:
+    """A literal travels as the text of its value, as an enum does."""
+
+    @pytest.fixture(scope="function", autouse=True)
+    def add_endpoints(self, app):
+        @app.route("/literal-query-param/")
+        def literal_query_param(param: t.Literal["red", "blue"]):
+            return {"param": param}
+
+        @app.route("/optional-literal-query-param/")
+        def optional_literal_query_param(param: t.Literal["red", "blue"] | None = None):
+            return {"param": param}
+
+        @app.route("/list-literal-query-param/")
+        def list_literal_query_param(param: list[t.Literal[1, 2, 3]]):
+            assert all(isinstance(x, int) for x in param)
+            return {"param": param}
+
+        @app.route("/literal-path-param/{param}/")
+        def literal_path_param(param: t.Literal[1, 2]):
+            assert isinstance(param, int)
+            return {"param": param}
+
+    @pytest.mark.parametrize(
+        ["path", "query", "status_code", "expected"],
+        [
+            pytest.param("/literal-query-param/", "?param=red", 200, {"param": "red"}, id="query"),
+            pytest.param(
+                "/literal-query-param/",
+                "?param=green",
+                400,
+                [{"detail": "Not a valid choice, expected one of: 'red', 'blue'.", "pointer": "#/param"}],
+                id="query_outside_the_value_set",
+            ),
+            pytest.param(
+                "/literal-query-param/",
+                "",
+                400,
+                [{"detail": "Missing required parameter.", "pointer": "#/param"}],
+                id="query_missing",
+            ),
+            pytest.param("/optional-literal-query-param/", "?param=blue", 200, {"param": "blue"}, id="optional_given"),
+            pytest.param("/optional-literal-query-param/", "", 200, {"param": None}, id="optional_absent"),
+            pytest.param("/list-literal-query-param/", "?param=1&param=3", 200, {"param": [1, 3]}, id="list"),
+            pytest.param(
+                "/list-literal-query-param/",
+                "?param=1&param=4",
+                400,
+                [{"detail": "Not a valid choice, expected one of: '1', '2', '3'.", "pointer": "#/param/1"}],
+                id="list_outside_the_value_set",
+            ),
+            pytest.param("/literal-path-param/2/", "", 200, {"param": 2}, id="path"),
+            pytest.param(
+                "/literal-path-param/3/",
+                "",
+                400,
+                [{"detail": "Not a valid choice, expected one of: '1', '2'.", "pointer": "#/param"}],
+                id="path_outside_the_value_set",
+            ),
+        ],
+    )
+    async def test_literal_param(self, client, path, query, status_code, expected):
+        response = await client.get(f"{path}{query}")
+
+        assert response.status_code == status_code, response.text
+        assert (response.json() if status_code == 200 else response.json()["errors"]) == expected
+
+    @pytest.mark.parametrize(
+        ["path", "schema"],
+        [
+            pytest.param("/literal-query-param/", {"type": "string", "enum": ["red", "blue"]}, id="query"),
+            pytest.param(
+                "/optional-literal-query-param/",
+                {"anyOf": [{"type": "string", "enum": ["red", "blue"]}, {"type": "null"}]},
+                id="optional",
+            ),
+            pytest.param(
+                "/list-literal-query-param/",
+                {"type": "array", "items": {"type": "integer", "enum": [1, 2, 3]}},
+                id="list",
+            ),
+            pytest.param("/literal-path-param/{param}/", {"type": "integer", "enum": [1, 2]}, id="path"),
+        ],
+    )
+    def test_literal_param_schema(self, app, path, schema):
+        (parameter,) = app.schema.schema["paths"][path]["get"]["parameters"]
+
+        assert parameter["schema"] == schema

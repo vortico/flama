@@ -1,6 +1,7 @@
 import datetime
 import decimal
 import enum
+import typing as t
 import uuid
 from unittest.mock import Mock
 
@@ -17,6 +18,7 @@ from flama.schemas.primitives import (
     Enum,
     Float,
     Integer,
+    Literal,
     Optional,
     Primitive,
     Repeated,
@@ -84,6 +86,10 @@ class TestCasePrimitive:
             ),
             pytest.param(Enum(_Colour), "red", _Colour.red, id="enum"),
             pytest.param(Enum(_Level), "2", _Level.high, id="enum_of_integers"),
+            pytest.param(Literal(("a", "b")), "b", "b", id="literal"),
+            pytest.param(Literal((1, 2)), "2", 2, id="literal_of_integers"),
+            # A literal value is named by its text, whatever its type.
+            pytest.param(Literal((True, None)), "True", True, id="literal_of_boolean"),
             pytest.param(Optional(Integer()), "1", 1, id="optional"),
             pytest.param(Repeated(Integer()), ["1", "2", "1"], [1, 2, 1], id="list"),
             pytest.param(Repeated(Integer(), set), ["1", "2", "1"], {1, 2}, id="set"),
@@ -123,6 +129,8 @@ class TestCasePrimitive:
             pytest.param(DateTime(), "yesterday", ["Not a valid datetime, expected ISO 8601."], id="datetime"),
             # A member is named by its value, so its name is not a second way to name it.
             pytest.param(Enum(_Colour), "RED", ["Not a valid choice, expected one of: 'red', 'blue'."], id="enum_name"),
+            pytest.param(Literal(("a", "b")), "c", ["Not a valid choice, expected one of: 'a', 'b'."], id="literal"),
+            pytest.param(Literal((1, 2)), "02", ["Not a valid choice, expected one of: '1', '2'."], id="literal_text"),
             pytest.param(
                 Repeated(Integer()),
                 ["1", "x", "3", "y"],
@@ -152,6 +160,10 @@ class TestCasePrimitive:
             pytest.param(Enum(_Colour), {"type": "string", "enum": ["red", "blue"]}, id="enum"),
             pytest.param(Enum(_Level), {"type": "integer", "enum": [1, 2]}, id="enum_of_integers"),
             pytest.param(Enum(_Mixed), {"enum": ["a", 1]}, id="enum_of_mixed_values"),
+            pytest.param(Literal(("a", "b")), {"type": "string", "enum": ["a", "b"]}, id="literal"),
+            pytest.param(Literal((1, 2)), {"type": "integer", "enum": [1, 2]}, id="literal_of_integers"),
+            pytest.param(Literal(("a",)), {"type": "string", "enum": ["a"]}, id="literal_of_one_value"),
+            pytest.param(Literal((True, False)), {"enum": [True, False]}, id="literal_of_booleans"),
             pytest.param(Optional(Integer()), {"anyOf": [{"type": "integer"}, {"type": "null"}]}, id="optional"),
             pytest.param(Repeated(Integer()), {"type": "array", "items": {"type": "integer"}}, id="list"),
             pytest.param(Repeated(Integer(), tuple), {"type": "array", "items": {"type": "integer"}}, id="tuple"),
@@ -180,6 +192,7 @@ class TestCasePrimitive:
             pytest.param(Time(), datetime.time(10, 30), "10:30:00", id="time"),
             pytest.param(DateTime(), datetime.datetime(2026, 11, 26, 10, 30), "2026-11-26T10:30:00", id="datetime"),
             pytest.param(Enum(_Colour), _Colour.red, "red", id="enum"),
+            pytest.param(Literal(("a", "b")), "a", "a", id="literal"),
             pytest.param(Optional(Enum(_Colour)), _Colour.red, "red", id="optional"),
             pytest.param(Optional(Integer()), None, None, id="optional_none"),
             pytest.param(Repeated(Enum(_Colour), tuple), (_Colour.red, _Colour.blue), ["red", "blue"], id="tuple"),
@@ -211,6 +224,9 @@ class TestCasePrimitive:
             pytest.param(frozenset[str], Repeated(String(), frozenset), id="frozenset"),
             pytest.param(tuple[int, ...], Repeated(Integer(), tuple), id="tuple_of_any_length"),
             pytest.param(list[_Colour], Repeated(Enum(_Colour)), id="list_of_enum"),
+            pytest.param(t.Literal["a", "b"], Literal(("a", "b")), id="literal"),
+            pytest.param(t.Literal["a", "b"] | None, Optional(Literal(("a", "b"))), id="optional_literal"),
+            pytest.param(list[t.Literal[1, 2]], Repeated(Literal((1, 2))), id="list_of_literal"),
             # Optionality says whether a value is required, never what it is, so it must not hide the list.
             pytest.param(list[int] | None, Optional(Repeated(Integer())), id="optional_list"),
             # Each item of a fixed-length tuple has its own type, which a repeated value cannot carry.
