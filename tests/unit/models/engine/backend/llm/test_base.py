@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import numpy as np
 import pytest
+from transformers.utils.chat_template_utils import render_jinja_template
 
 from flama import exceptions
 from flama.models.engine.backend.llm._base import LLMBackend, TransformerLLMBackend
@@ -537,6 +538,50 @@ class TestCaseLLMBackend:
             assert sent_kwargs == expected_template_kwargs
         else:
             assert backend.template_calls == []
+
+    async def test_prepare_input_keeps_qwen_system_roles_in_place(self) -> None:
+        """Retry a restrictive ChatML template without changing the roles or message order."""
+        template = r"""
+{%- for message in messages %}
+    {%- set content = message.content %}
+    {%- if message.role == 'system' %}
+        {%- if loop.first %}
+            {{- '<|im_start|>system\n' + content + '<|im_end|>\n' }}
+        {%- else %}
+            {{- raise_exception('System message must be at the beginning.') }}
+        {%- endif %}
+    {%- else %}
+        {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
+    {%- endif %}
+{%- endfor %}
+"""
+        backend = _FakeLLMBackend(chat_template=template)
+        messages = [
+            SystemMessage(content=(TextContent(text="initial instruction"),)),
+            UserMessage(content=(TextContent(text="first"),)),
+            AssistantMessage(content=(TextContent(text="reply"),)),
+            SystemMessage(content=(TextContent(text="later instruction"),)),
+            UserMessage(content=(TextContent(text="next"),)),
+        ]
+
+        def render(
+            messages: list[dict[str, t.Any]], *, chat_template: str = template, tokenize: bool, **kwargs: t.Any
+        ) -> str:
+            assert not tokenize
+            rendered, _ = render_jinja_template([messages], chat_template=chat_template, **kwargs)
+            return rendered[0]
+
+        with patch.object(backend, "apply_chat_template", side_effect=render) as apply_template:
+            inputs = await backend.prepare_input(messages)
+
+        assert apply_template.call_count == 2
+        assert inputs.text == (
+            "<|im_start|>system\ninitial instruction<|im_end|>\n"
+            "<|im_start|>user\nfirst<|im_end|>\n"
+            "<|im_start|>assistant\nreply<|im_end|>\n"
+            "<|im_start|>system\nlater instruction<|im_end|>\n"
+            "<|im_start|>user\nnext<|im_end|>\n"
+        )
 
     @pytest.mark.parametrize(
         ["render", "expected"],
