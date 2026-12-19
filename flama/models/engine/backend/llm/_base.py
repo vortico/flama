@@ -3,6 +3,8 @@ import functools
 import logging
 import typing as t
 
+from jinja2 import TemplateError
+
 from flama import exceptions, types
 from flama.models.engine.backend._base import Backend
 from flama.models.engine.llm.delta import EngineDelta
@@ -535,6 +537,30 @@ class TransformerLLMBackend(LLMBackend):
         function["parameters"] = tool.parameters
         return {"type": tool.type, "function": function}
 
+    def _render_with_system_fallback(self, messages: list[dict[str, t.Any]], kwargs: dict[str, t.Any]) -> str:
+        """Retry the Qwen template with its later system turns still tagged as system."""
+        rejection = "System message must be at the beginning."
+        try:
+            return self.apply_chat_template(messages, tokenize=False, **kwargs)
+        except TemplateError as error:
+            template = kwargs.get("chat_template", self.chat_template)
+            guard = f"raise_exception('{rejection}')"
+            system_header = r"'<|im_start|>system\n'"
+            if (
+                str(error) != rejection
+                or not isinstance(template, str)
+                or guard not in template
+                or system_header not in template
+                or not any(message["role"] == "system" for message in messages[1:])
+            ):
+                raise
+
+        # Qwen already renders the leading system turn separately. Render subsequent
+        # system turns in its message loop without changing the last-user calculation.
+        system_turn = system_header + r" + content + '<|im_end|>\n'"
+        compatible_template = template.replace(guard, system_turn, 1)
+        return self.apply_chat_template(messages, tokenize=False, **{**kwargs, "chat_template": compatible_template})
+
     async def prepare_input(
         self,
         messages: t.Sequence[Message],
@@ -595,7 +621,7 @@ class TransformerLLMBackend(LLMBackend):
 
         template_msgs = [self._dump_message(msg, drop_tool_narration=drop_tool_narration) for msg in messages]
         # The template has already emitted BOS, hence `add_special_tokens=False`.
-        rendered = self.apply_chat_template(template_msgs, tokenize=False, **kwargs)
+        rendered = self._render_with_system_fallback(template_msgs, kwargs)
         tokens = self.encode(rendered, add_special_tokens=False)
         return EngineInput(tokens=tokens, text=rendered, images=tuple(images), audios=tuple(audios))
 
