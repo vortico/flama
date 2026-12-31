@@ -2,7 +2,7 @@ import typing as t
 
 import pytest
 
-from flama.injection.components import Component, Components
+from flama.injection.components import Component, Components, _ComponentSignature
 from flama.injection.exceptions import ComponentNotFound
 from flama.injection.resolver import Parameter
 
@@ -12,6 +12,18 @@ Foo = t.NewType("Foo", int)
 class Bar:
     def __init__(self, x=None):
         self.x = x
+
+
+def _sync_resolve(x: int) -> Foo:
+    return Foo(x)
+
+
+async def _async_resolve(x: int) -> Foo:
+    return Foo(x)
+
+
+def _parameter_resolve(parameter: Parameter) -> Bar:
+    return Bar(parameter)
 
 
 class TestCaseComponent:
@@ -54,6 +66,32 @@ class TestCaseComponent:
 
     def test_signature(self, foo_component):
         assert foo_component.signature() == {"x": Parameter("x", int)}
+
+    @pytest.mark.parametrize(
+        ["resolve", "parameters", "return_annotation", "is_async", "use_parameter"],
+        [
+            pytest.param(_sync_resolve, {"x": Parameter("x", int)}, Foo, False, False, id="sync"),
+            pytest.param(_async_resolve, {"x": Parameter("x", int)}, Foo, True, False, id="async"),
+            pytest.param(
+                _parameter_resolve,
+                {"parameter": Parameter("parameter", Parameter)},
+                Bar,
+                False,
+                True,
+                id="using_its_parameter",
+            ),
+        ],
+    )
+    def test_component_signature(self, resolve, parameters, return_annotation, is_async, use_parameter):
+        signature = _ComponentSignature(resolve)
+
+        assert signature.parameters == parameters
+        assert signature.return_annotation is return_annotation
+        assert signature.is_async is is_async
+        assert signature.use_parameter is use_parameter
+
+    def test_signature_read_once(self, foo_component):
+        assert foo_component._signature is foo_component._signature
 
     async def test_call(self, foo_component):
         assert await foo_component(1) == Foo(1)

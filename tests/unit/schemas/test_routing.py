@@ -9,7 +9,7 @@ import flama.types.websockets
 from flama import Component, endpoints, exceptions, http, routing, types
 from flama.schemas.data_structures import Parameter, ParameterLocation
 from flama.schemas.libs._libraries import libraries
-from flama.schemas.routing import ParametersDescriptor
+from flama.schemas.routing import ParametersDescriptor, _ParametersBuilder
 
 
 class Custom: ...
@@ -408,3 +408,82 @@ class TestCaseParametersDescriptor:
 
         with exception:
             descriptor._app
+
+
+class TestCaseParametersDescriptorCache:
+    """Descriptors are computed once, and again only when what they are computed from changes."""
+
+    @pytest.fixture(scope="function")
+    def route(self, app):
+        @app.route("/items/{id}/")
+        def item(id: int, page: int = 1):
+            return {"id": id}
+
+        return next(x for x in app.routes if getattr(x, "path", None) == "/items/{id}/")
+
+    @pytest.mark.parametrize("name", ["query", "path", "body", "response"])
+    def test_computed_once(self, route, name):
+        assert getattr(route.parameters, name) is getattr(route.parameters, name)
+
+    def test_builder_eq(self, app, route):
+        class Other: ...
+
+        class OtherComponent(Component):
+            def resolve(self) -> Other:
+                return Other()
+
+        builder = _ParametersBuilder(route, app.injector)
+        other_route = Mock()
+
+        assert builder == _ParametersBuilder(route, app.injector)
+        assert builder != _ParametersBuilder(other_route, app.injector)
+        assert builder != object()
+
+        app.add_component(OtherComponent())
+
+        # Built from other components, so it builds other parameters.
+        assert builder != _ParametersBuilder(route, app.injector)
+
+    def test_recomputed_when_components_change(self, app, route):
+        query = route.parameters.query
+
+        class Other: ...
+
+        class OtherComponent(Component):
+            def resolve(self) -> Other:
+                return Other()
+
+        app.add_component(OtherComponent())
+
+        assert route.parameters.query is not query
+        assert route.parameters.query == query
+
+    def test_recomputed_when_built_for_another_app(self, route):
+        query = route.parameters.query
+
+        route.parameters._build(flama.Flama(schema=None, docs=None))
+
+        assert route.parameters.query is not query
+
+    def test_recomputed_when_parent_components_change(self):
+        parent, mounted = flama.Flama(schema=None, docs=None), flama.Flama(schema=None, docs=None)
+
+        @mounted.route("/items/")
+        def items(page: int = 1):
+            return {"page": page}
+
+        parent.mount("/mounted", app=mounted)
+        route = next(x for x in mounted.routes if getattr(x, "path", None) == "/items/")
+        query = route.parameters.query
+
+        class Other: ...
+
+        class OtherComponent(Component):
+            def resolve(self) -> Other:
+                return Other()
+
+        # A mounted application resolves with its parents' components too, though its routes are not built again.
+        parent.add_component(OtherComponent())
+
+        assert route.parameters.query is not query
+        assert route.parameters.query == query

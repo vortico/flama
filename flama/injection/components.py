@@ -1,4 +1,6 @@
 import abc
+import dataclasses
+import functools
 import inspect
 import typing as t
 
@@ -6,6 +8,29 @@ from flama.injection.exceptions import ComponentError, ComponentNotFound
 from flama.injection.resolver import Parameter
 
 __all__ = ["Component", "Components"]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ComponentSignature:
+    """What a component's resolve method declares, read once since inspecting it is costly.
+
+    :param resolve: The component's resolve method.
+    """
+
+    resolve: dataclasses.InitVar[t.Callable[..., t.Any]]
+    parameters: dict[str, Parameter] = dataclasses.field(init=False)
+    return_annotation: t.Any = dataclasses.field(init=False)
+    is_async: bool = dataclasses.field(init=False)
+    # Whether it receives the parameter it resolves, which then tells its values apart.
+    use_parameter: bool = dataclasses.field(init=False)
+
+    def __post_init__(self, resolve: t.Callable[..., t.Any]) -> None:
+        signature = inspect.signature(resolve)
+        parameters = {k: Parameter.from_parameter(v) for k, v in signature.parameters.items()}
+        object.__setattr__(self, "parameters", parameters)
+        object.__setattr__(self, "return_annotation", signature.return_annotation)
+        object.__setattr__(self, "is_async", inspect.iscoroutinefunction(resolve))
+        object.__setattr__(self, "use_parameter", any(x.annotation is Parameter for x in parameters.values()))
 
 
 class Component(metaclass=abc.ABCMeta):
@@ -39,7 +64,7 @@ class Component(metaclass=abc.ABCMeta):
         :param parameter: The parameter to check if that component can handle it.
         :return: True if this component can handle the given parameter.
         """
-        if (return_annotation := self._resolve_signature.return_annotation) is inspect.Signature.empty:
+        if (return_annotation := self._signature.return_annotation) is inspect.Signature.empty:
             raise ComponentError(
                 f"Component '{self.__class__.__name__}' must include a return annotation on the 'resolve' method, or "
                 f"override 'can_handle_parameter'"
@@ -47,32 +72,20 @@ class Component(metaclass=abc.ABCMeta):
 
         return parameter.annotation is return_annotation
 
-    @property
-    def _resolve_signature(self) -> inspect.Signature:
-        if not hasattr(self, "__resolve_signature_cache__"):
-            self.__resolve_signature_cache__ = inspect.signature(self.resolve)
-        return self.__resolve_signature_cache__
+    @functools.cached_property
+    def _signature(self) -> _ComponentSignature:
+        return _ComponentSignature(self.resolve)
 
     def signature(self) -> dict[str, Parameter]:
         """Component resolver signature.
 
         :return: Component resolver signature.
         """
-        if not hasattr(self, "__signature_cache__"):
-            self.__signature_cache__ = {
-                k: Parameter.from_parameter(v) for k, v in self._resolve_signature.parameters.items()
-            }
-        return self.__signature_cache__
+        return self._signature.parameters
 
     @property
     def use_parameter(self) -> bool:
-        return any(x for x in self.signature().values() if x.annotation is Parameter)
-
-    @property
-    def _is_resolve_async(self) -> bool:
-        if not hasattr(self, "__is_resolve_async__"):
-            self.__is_resolve_async__ = inspect.iscoroutinefunction(self.resolve)
-        return self.__is_resolve_async__
+        return self._signature.use_parameter
 
     async def __call__(self, *args, **kwargs):
         """Performs a resolution by calling this component's resolve method.
@@ -81,7 +94,7 @@ class Component(metaclass=abc.ABCMeta):
         :param kwargs: Resolve keyword arguments.
         :return: Resolve result.
         """
-        if self._is_resolve_async:
+        if self._signature.is_async:
             return await self.resolve(*args, **kwargs)
 
         return self.resolve(*args, **kwargs)
@@ -112,7 +125,7 @@ class Components(tuple[Component, ...]):
 
             if is_default:
                 try:
-                    return_annotation = component._resolve_signature.return_annotation
+                    return_annotation = component._signature.return_annotation
                 except (AttributeError, TypeError, ValueError):
                     custom_indices.append(i)
                     continue

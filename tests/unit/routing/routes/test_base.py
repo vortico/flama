@@ -58,6 +58,9 @@ class TestCaseBaseEndpointWrapper:
         assert endpoint != endpoint_bar
         assert endpoint_foo != endpoint_bar
 
+    def test_hash(self, wrapper_cls, handler):
+        assert hash(wrapper_cls(handler)) == hash(wrapper_cls(handler)) == hash(handler)
+
 
 class TestCaseBaseRoute:
     @pytest.fixture(scope="function")
@@ -103,6 +106,11 @@ class TestCaseBaseRoute:
 
         assert route_cls("/", foo, name="foo") == route_cls("/", foo, name="foo")
         assert route_cls("/", foo, name="foo") != route_cls("/", foo, name="bar")
+
+    def test_hash(self, route_cls):
+        def foo(): ...
+
+        assert hash(route_cls("/", foo, name="foo")) == hash(route_cls("/", foo, name="foo"))
 
     def test_repr(self, route_cls):
         def foo(): ...

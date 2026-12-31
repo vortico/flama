@@ -414,6 +414,11 @@ class TestCaseRoute:
         assert Route("/", foo, methods={"GET"}) == Route("/", foo, methods={"GET"})
         assert Route("/", foo, methods={"GET"}) != Route("/", foo, methods={"POST"})
 
+    def test_hash(self):
+        def foo(): ...
+
+        assert hash(Route("/", foo, methods={"GET"})) == hash(Route("/", foo, methods={"GET"}))
+
     def test_repr(self):
         def foo(): ...
 

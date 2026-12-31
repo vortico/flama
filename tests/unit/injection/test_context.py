@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import pytest
 
 from flama.injection.context import Context, Field
@@ -177,3 +179,13 @@ class TestCaseContextHash:
 
         ctx = ListContext(items=[1, 2, 3])
         hash(ctx)
+
+
+class TestCaseContextEqIdentity:
+    def test_eq_same_instance_compares_no_values(self):
+        ctx = SimpleContext(x=1, name="a")
+
+        with patch.object(ctx, "_data", wraps=ctx._data) as data:
+            assert ctx == ctx
+
+        assert data.get.call_count == 0

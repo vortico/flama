@@ -8,10 +8,9 @@ from flama.cache import LRUCache
 from flama.injection.components import Component, Components
 from flama.injection.context import Context as BaseContext
 from flama.injection.context import Field
-from flama.injection.exceptions import ComponentError, ComponentNotFound, InjectionError, ValueNotFound
-from flama.injection.injector import InjectionCache
+from flama.injection.exceptions import ComponentError, ComponentNotFound, ContextError, InjectionError, ValueNotFound
+from flama.injection.injector import Injector
 from flama.injection.resolver import (
-    CacheKey,
     ComponentNode,
     ComponentStep,
     ContextNode,
@@ -163,7 +162,7 @@ class ResolverContext(BaseContext):
     y = Field(CustomInt)
 
 
-class TestCaseCacheKey:
+class TestCaseComponentStepKey:
     @pytest.mark.parametrize(
         ["component", "parameter", "expected_parameter"],
         [
@@ -172,10 +171,11 @@ class TestCaseCacheKey:
             pytest.param(foo_component, Parameter("foo", Foo), None, id="not_using_its_parameter"),
         ],
     )
-    def test_build(self, component, parameter, expected_parameter):
-        context = Context()
+    def test_key(self, component, parameter, expected_parameter):
+        node = ComponentNode(name=parameter.name, parameter=parameter, nodes=[], component=component)
+        (step,) = Step.build(node, [])
 
-        assert CacheKey.build(component, parameter, context) == CacheKey(component, expected_parameter, context)
+        assert step.key == (component, expected_parameter)
 
 
 class TestCaseResolutionTree:
@@ -454,11 +454,11 @@ class TestCaseResolutionTree:
         ),
     )
     async def test_value(self, context_cls, components, uuid_mock, parameter, calls, uuid_calls):
-        cache = InjectionCache()
+        injector = Injector(context_cls, components)
         tree = ResolutionTree.build(parameter, context_cls, components)
 
         for context, value in calls:
-            assert await tree.value(context, cache=cache) == value
+            assert await tree.value(context, resolved=injector._resolved_values(context)) == value
 
         assert uuid_mock.uuid4.call_args_list == uuid_calls
 
@@ -480,7 +480,7 @@ class TestCaseResolutionTree:
         tree = ResolutionTree.build(parameter, context_cls, components)
 
         with exception:
-            assert await tree.value(Context(), cache=InjectionCache()) == result
+            assert await tree.value(Context(), resolved={}) == result
 
     @pytest.mark.parametrize(
         ["annotation", "context", "values", "uuid_calls"],
@@ -493,14 +493,27 @@ class TestCaseResolutionTree:
         ),
     )
     async def test_value_per_name(self, context_cls, components, uuid_mock, annotation, context, values, uuid_calls):
-        cache = InjectionCache()
         trees = [
             ResolutionTree.build(Parameter(name, annotation, Empty), context_cls, components)
             for name in ("foo", "other")
         ]
 
-        assert [await tree.value(context, cache=cache) for tree in trees] == values
+        resolved: dict = {}
+        assert [await tree.value(context, resolved=resolved) for tree in trees] == values
         assert uuid_mock.uuid4.call_args_list == uuid_calls
+
+    async def test_value_after_context_changes(self, context_cls, components, uuid_mock):
+        injector = Injector(context_cls, components)
+        tree = ResolutionTree.build(Parameter("foo", Cacheable, Empty), context_cls, components)
+        context = Context(x=0)
+
+        await tree.value(context, resolved=injector._resolved_values(context))
+        await tree.value(context, resolved=injector._resolved_values(context))
+        # A context holding other values is another context, whose values are resolved again.
+        context.x = 1
+        await tree.value(context, resolved=injector._resolved_values(context))
+
+        assert uuid_mock.uuid4.call_args_list == [call(), call()]
 
 
 class TestCaseResolver:
@@ -639,16 +652,16 @@ class TestCaseStep:
         assert steps[1].deps == (("x", 0),)
         assert steps[1].component is foo_component
 
-    async def test_execute_context_step(self, context):
+    async def test_value_context_step(self, context):
         step = ContextStep(context_key="x")
-        assert await step.execute([], context, None) == 42
+        assert await step.value([], context, None) == 42
 
-    async def test_execute_parameter_step(self, context):
+    async def test_value_parameter_step(self, context):
         param = Parameter("bar", Bar)
         step = ParameterStep(parameter=param)
-        assert await step.execute([], context, None) is param
+        assert await step.value([], context, None) is param
 
-    async def test_execute_component_step(self, context):
+    async def test_value_component_step(self, context):
         node = ComponentNode(
             name="foo",
             parameter=Parameter("foo", Foo),
@@ -658,10 +671,10 @@ class TestCaseStep:
         steps = Step.build(node, [])
         results = []
         for step in steps:
-            results.append(await step.execute(results, context, None))
+            results.append(await step.value(results, context, None))
         assert results[-1] == Foo(42)
 
-    async def test_execute_component_step_with_cache(self, context):
+    async def test_value_component_step_with_cache(self, context):
         cache = LRUCache()
         node = ComponentNode(
             name="foo",
@@ -673,12 +686,12 @@ class TestCaseStep:
 
         results = []
         for step in steps:
-            results.append(await step.execute(results, context, cache))
+            results.append(await step.value(results, context, cache))
         first = results[-1]
 
         results = []
         for step in steps:
-            results.append(await step.execute(results, context, cache))
+            results.append(await step.value(results, context, cache))
         second = results[-1]
 
         assert first == second == Foo(42)
@@ -689,3 +702,16 @@ class TestCaseResolutionTreeBuildNode:
         components = Components([foo_component])
         with pytest.raises(InjectionError, match="root function cannot define an argument with Parameter type"):
             ResolutionTree.build(Parameter("p", Parameter), Context, components)
+
+    @pytest.mark.parametrize("name", ["self", "cls"])
+    def test_bound_parameter_raises(self, name):
+        with pytest.raises(InjectionError, match=f"Parameter '{name}' is bound by its method, not injected"):
+            ResolutionTree.build(Parameter(name, Foo), Context, Components([foo_component]))
+
+    def test_context_node_without_field_raises(self):
+        with pytest.raises(ContextError, match="No context field holds"):
+            ContextNode._build(Parameter("foo", Foo), Context, Components([]))
+
+    def test_step_for_unknown_node_raises(self):
+        with pytest.raises(InjectionError, match="No step is built for a node of type 'MagicMock'"):
+            Step.build(MagicMock(spec=[]), [])

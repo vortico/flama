@@ -66,6 +66,14 @@ class XContext(BaseContext):
     x = Field(CustomStr)
 
 
+def _component_handler(x: CustomStr, foo: Foo):
+    return x, foo
+
+
+def _context_handler(x: CustomStr):
+    return x
+
+
 class FooBarContext(BaseContext):
     foo = Field(Foo)
     bar = Field(Bar)
@@ -324,3 +332,66 @@ class TestCaseInjector:
         with exception:
             assert (await injector.inject(handler, XContext()))() == result
             assert await injector.value(Foo, XContext(), default=Foo("default")) == result
+
+    @pytest.mark.parametrize(
+        ["handler", "annotation", "cached"],
+        (
+            pytest.param(_component_handler, Foo, 1, id="components"),
+            # Nothing a component resolves is held, so the context is not hashed to look its values up.
+            pytest.param(_context_handler, CustomStr, 0, id="context_only"),
+        ),
+    )
+    async def test_values_held_for_components(self, handler, annotation, cached):
+        injector = Injector(XContext, Components([LiteralFooComponent()]))
+        context = XContext(x=CustomStr("x"))
+
+        await injector.inject(handler, context)
+        await injector.value(annotation, context)
+
+        assert len(injector.cache) == cached
+
+    def test_resolved_values(self, injector):
+        context = XContext(x=CustomStr("x"))
+
+        assert injector._resolved_values(context) is injector._resolved_values(context)
+        # Contexts holding the same values share what was resolved for them.
+        assert injector._resolved_values(XContext(x=CustomStr("x"))) is injector._resolved_values(context)
+        assert injector._resolved_values(XContext(x=CustomStr("y"))) is not injector._resolved_values(context)
+
+    def test_resolved_values_after_change(self, injector):
+        context = XContext(x=CustomStr("x"))
+        injector._resolved_values(context)["key"] = "value"
+
+        context.x = CustomStr("y")
+
+        assert injector._resolved_values(context) == {}
+
+    def test_resolved_values_hashes_once(self, injector):
+        context = XContext(x=CustomStr("x"))
+        hashed = []
+
+        with patch.object(XContext, "__hash__", lambda self: hashed.append(self) or 1):
+            injector._resolved_values(context)
+
+        assert hashed == [context]
+
+    def test_resolved_values_hash_collision(self, injector):
+        context, other = XContext(x=CustomStr("x")), XContext(x=CustomStr("y"))
+
+        # Another context hashing the same takes the entry over, so neither ever reads the other's values.
+        with patch.object(XContext, "__hash__", lambda self: 1):
+            injector._resolved_values(context)["key"] = "value"
+            assert injector._resolved_values(other) == {}
+            assert injector._resolved_values(context) == {}
+
+    def test_resolved_values_bounded(self):
+        injector = Injector(XContext)
+        injector.cache.max_size = 2
+        contexts = [XContext(x=CustomStr(str(i))) for i in range(3)]
+        first = injector._resolved_values(contexts[0])
+
+        for context in contexts[1:]:
+            injector._resolved_values(context)
+
+        assert len(injector.cache) == 2
+        assert injector._resolved_values(contexts[0]) is not first

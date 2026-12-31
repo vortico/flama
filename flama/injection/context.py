@@ -143,8 +143,13 @@ class Context(metaclass=ContextType):
         return getattr(self, key)
 
     def __eq__(self, other: object, /) -> bool:
+        # A cached value is mostly looked up for the very context it was cached for, which compares every value.
+        if other is self:
+            return True
+
         if not isinstance(other, self.__class__):
             return NotImplemented
+
         return all(self._data.get(name) == other._data.get(name) for name in self.__fields__)
 
     def __hash__(self) -> int:

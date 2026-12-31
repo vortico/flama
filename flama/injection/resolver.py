@@ -12,7 +12,7 @@ from flama.injection.types import BUILTIN_TYPES, InjectionContext
 if t.TYPE_CHECKING:
     from flama.injection.components import Component, Components
 
-__all__ = ["CacheKey", "Empty", "Return", "Parameter", "Resolver"]
+__all__ = ["Empty", "Return", "Parameter", "Resolver"]
 
 
 Empty = _compat.sentinel("Empty")
@@ -51,29 +51,6 @@ class Return(Parameter):
 
 
 @dataclasses.dataclass(frozen=True)
-class CacheKey:
-    """The key a value resolved by a component is cached under for a context.
-
-    The parameter is left out for a component that never receives it, since its value cannot depend on it.
-    """
-
-    component: "Component"
-    parameter: Parameter | None
-    context: t.Hashable
-
-    @classmethod
-    def build(cls, component: "Component", parameter: Parameter, context: t.Hashable) -> "CacheKey":
-        """Build the key a component's value for a parameter is cached under for a context.
-
-        :param component: The component resolving the parameter.
-        :param parameter: The parameter resolved.
-        :param context: The context it is resolved for.
-        :return: Cache key.
-        """
-        return cls(component, parameter if component.use_parameter else None, context)
-
-
-@dataclasses.dataclass(frozen=True)
 class _Missing:
     """A value a component could not give, with the error raised if no parameter falls back on its default."""
 
@@ -108,8 +85,10 @@ class ResolutionNode(abc.ABC, t.Generic[InjectionContext]):
         :param parent: Parameter whose component depends on this one.
         :param path: Components depended on to reach this parameter, with the parameter each resolves.
         :return: Resolution node.
+        :raises InjectionError: If the parameter is the instance or class a method is bound to.
         """
-        assert parameter.name not in ("self", "cls")
+        if parameter.name in ("self", "cls"):
+            raise exceptions.InjectionError(f"Parameter '{parameter.name}' is bound by its method, not injected")
 
         if parameter.annotation is not Empty and context_cls.lookup(parameter.annotation) is not None:
             return ContextNode._build(parameter, context_cls, components, parent, path)
@@ -238,8 +217,8 @@ class ContextNode(ResolutionNode[InjectionContext]):
         path: tuple[tuple["Component", Parameter], ...] = (),
     ) -> ResolutionNode[InjectionContext]:
         """Build the node reading a parameter from the context field its type names."""
-        context_name = context_cls.lookup(parameter.annotation)
-        assert context_name is not None
+        if (context_name := context_cls.lookup(parameter.annotation)) is None:
+            raise exceptions.ContextError(f"No context field holds '{parameter.annotation}'")
 
         return cls(parameter.name, Parameter(context_name, parameter.annotation), nodes=[])
 
@@ -276,22 +255,25 @@ class Step(abc.ABC, t.Generic[InjectionContext]):
 
     @staticmethod
     def build(node: ResolutionNode, steps: list["Step"]) -> list["Step"]:
-        """Flatten a resolution node into the steps list (post-order)."""
+        """Flatten a resolution node into the steps list (post-order).
+
+        :raises InjectionError: If the node is of no kind a step is built for.
+        """
         if isinstance(node, ContextNode):
             ContextStep._build(node, steps)
         elif isinstance(node, ParameterNode):
             ParameterStep._build(node, steps)
-        else:
-            assert isinstance(node, ComponentNode)
+        elif isinstance(node, ComponentNode):
             ComponentStep._build(node, steps)
+        else:
+            raise exceptions.InjectionError(f"No step is built for a node of type '{type(node).__name__}'")
+
         return steps
 
-    @staticmethod
     @abc.abstractmethod
-    def _build(node: ResolutionNode, steps: list["Step"]) -> list["Step"]: ...
-
-    @abc.abstractmethod
-    async def execute(self, results: list, context: InjectionContext, cache: LRUCache | None) -> t.Any: ...
+    async def value(
+        self, results: list, context: InjectionContext, resolved: t.MutableMapping[t.Hashable, t.Any] | None
+    ) -> t.Any: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -301,12 +283,13 @@ class ContextStep(Step):
     context_key: str
 
     @staticmethod
-    def _build(node: ResolutionNode, steps: list[Step]) -> list[Step]:
-        assert isinstance(node, ContextNode)
+    def _build(node: ContextNode, steps: list[Step]) -> list[Step]:
         steps.append(ContextStep(context_key=node.parameter.name))
         return steps
 
-    async def execute(self, results: list, context: InjectionContext, cache: LRUCache | None) -> t.Any:
+    async def value(
+        self, results: list, context: InjectionContext, resolved: t.MutableMapping[t.Hashable, t.Any] | None
+    ) -> t.Any:
         return context[self.context_key]
 
 
@@ -317,12 +300,13 @@ class ParameterStep(Step):
     parameter: Parameter
 
     @staticmethod
-    def _build(node: ResolutionNode, steps: list[Step]) -> list[Step]:
-        assert isinstance(node, ParameterNode)
+    def _build(node: ParameterNode, steps: list[Step]) -> list[Step]:
         steps.append(ParameterStep(parameter=node.parameter))
         return steps
 
-    async def execute(self, results: list, context: InjectionContext, cache: LRUCache | None) -> t.Any:
+    async def value(
+        self, results: list, context: InjectionContext, resolved: t.MutableMapping[t.Hashable, t.Any] | None
+    ) -> t.Any:
         return self.parameter
 
 
@@ -333,10 +317,15 @@ class ComponentStep(Step):
     component: "Component"
     parameter: Parameter
     deps: tuple[tuple[str, int], ...]
+    # What its value is kept under among the values resolved for a context, without the parameter for a component that
+    # never receives it, since its value cannot depend on it.
+    key: tuple["Component", Parameter | None] = dataclasses.field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", (self.component, self.parameter if self.component.use_parameter else None))
 
     @staticmethod
-    def _build(node: ResolutionNode, steps: list[Step]) -> list[Step]:
-        assert isinstance(node, ComponentNode)
+    def _build(node: ComponentNode, steps: list[Step]) -> list[Step]:
         deps: list[tuple[str, int]] = []
         for child in node.nodes:
             Step.build(child, steps)
@@ -344,42 +333,35 @@ class ComponentStep(Step):
         steps.append(ComponentStep(component=node.component, parameter=node.parameter, deps=tuple(deps)))
         return steps
 
-    async def execute(self, results: list, context: InjectionContext, cache: LRUCache | None) -> t.Any:
-        value = await self._value(results, context, cache)
+    async def value(
+        self, results: list, context: InjectionContext, resolved: t.MutableMapping[t.Hashable, t.Any] | None
+    ) -> t.Any:
+        """The component's value for the context, or the parameter's default when it, or what it depends on, has none.
+
+        :param results: Values of the steps already run.
+        :param context: Injection context.
+        :param resolved: Values already resolved for the context, if they are kept.
+        :return: The value, kept when the component allows it.
+        """
+        if self.component.cacheable and resolved is not None and self.key in resolved:
+            value = resolved[self.key]
+        else:
+            kwargs = {name: results[idx] for name, idx in self.deps}
+            if (missing := next((x for x in kwargs.values() if isinstance(x, _Missing)), None)) is not None:
+                value = missing
+            else:
+                try:
+                    value = await self.component(**kwargs)
+                except exceptions.ValueNotFound as e:
+                    value = _Missing(e.error)
+
+            # Kept as found, since parameters sharing a component that does not receive them may differ in default.
+            if self.component.cacheable and resolved is not None:
+                resolved[self.key] = value
 
         # A value not found is the parameter's default, if it has one, and otherwise reaches what depends on it.
         if isinstance(value, _Missing) and self.parameter.default is not Empty:
             return self.parameter.default
-
-        return value
-
-    async def _value(self, results: list, context: InjectionContext, cache: LRUCache | None) -> t.Any:
-        """The component's value for the context, or a missing value when it, or what it depends on, has none.
-
-        :param results: Values of the steps already executed.
-        :param context: Injection context.
-        :param cache: Cache of the values resolved for the context, if any.
-        :return: The value, cached when the component allows it.
-        """
-        key = CacheKey.build(self.component, self.parameter, context)
-
-        if self.component.cacheable and cache is not None:
-            try:
-                return cache[key]
-            except KeyError:
-                pass
-
-        kwargs = {name: results[idx] for name, idx in self.deps}
-        if (missing := next((x for x in kwargs.values() if isinstance(x, _Missing)), None)) is not None:
-            value = missing
-        else:
-            try:
-                value = await self.component(**kwargs)
-            except exceptions.ValueNotFound as e:
-                value = _Missing(e.error)
-
-        if self.component.cacheable and cache is not None:
-            cache[key] = value
 
         return value
 
@@ -406,10 +388,18 @@ class ResolutionTree(t.Generic[InjectionContext]):
     ) -> "ResolutionTree[InjectionContext]":
         return cls(root=ResolutionNode.build(parameter, context_cls, components))
 
-    async def value(self, context: InjectionContext, *, cache: LRUCache | None = None) -> t.Any:
+    async def value(
+        self, context: InjectionContext, *, resolved: t.MutableMapping[t.Hashable, t.Any] | None = None
+    ) -> t.Any:
+        """The value of the tree for a context.
+
+        :param context: Injection context.
+        :param resolved: Values already resolved for the context, which the ones resolved are added to, if any.
+        :return: The value.
+        """
         results = []
         for step in self._steps:
-            results.append(await step.execute(results, context, cache))
+            results.append(await step.value(results, context, resolved))
 
         if isinstance(results[-1], _Missing):
             raise results[-1].error

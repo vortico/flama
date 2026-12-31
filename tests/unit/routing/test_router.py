@@ -130,6 +130,10 @@ class TestCaseRouter:
         route = MagicMock(Route)
         assert Router(routes=[route], app=app_mock) == Router(routes=[route], app=app_mock)
 
+    def test_hash(self, app_mock):
+        route = MagicMock(Route)
+        assert hash(Router(routes=[route], app=app_mock)) == hash(Router(routes=[route], app=app_mock))
+
     @pytest.mark.parametrize(
         ["request_type"],
         (

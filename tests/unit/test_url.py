@@ -280,6 +280,9 @@ class TestCasePath:
     def test_bool(self, path, result):
         assert bool(Path(path)) is result
 
+    def test_hash(self):
+        assert hash(Path("/foo/{id:int}/")) == hash(Path("/foo/{id:int}/")) == hash("/foo/{id:int}/")
+
     @pytest.mark.parametrize(
         ["a", "b", "c", "exception"],
         (

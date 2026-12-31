@@ -6,7 +6,7 @@ from flama import _compat
 from flama.cache import LRUCache
 from flama.injection.components import Component, Components
 from flama.injection.exceptions import ComponentNotFound
-from flama.injection.resolver import CacheKey, Parameter, Resolver
+from flama.injection.resolver import Parameter, Resolver
 from flama.injection.types import Injected, InjectionContext
 
 __all__ = ["InjectionCache", "FunctionCache", "Injector"]
@@ -18,15 +18,10 @@ if t.TYPE_CHECKING:
 ROOT_NAME = "_root"
 
 
-class InjectionCache(LRUCache[CacheKey, t.Any]):
-    """A cache for injected component values.
+class InjectionCache(LRUCache[int, tuple[t.Hashable, dict[t.Hashable, t.Any]]]):
+    """A cache for the values components resolved, held with the context they were resolved for, by its hash."""
 
-    Held smaller than the default, since a fresh context per request means entries turn over quickly and each
-    one keeps whatever a component resolved to alive for as long as it stays.
-    """
-
-    def __init__(self, *, max_size: int = 2**8) -> None:
-        super().__init__(max_size=max_size)
+    ...
 
 
 class FunctionCache(LRUCache[int, tuple[t.Callable, dict[str, "ResolutionTree"]]]):
@@ -57,7 +52,8 @@ class Injector(t.Generic[InjectionContext]):
         self._function_cache: FunctionCache = FunctionCache()
         self._components = Components()
         self.components = Components(components or [])
-        self.cache = InjectionCache()
+        # Held small, since a fresh context per request turns its values over quickly.
+        self.cache = InjectionCache(max_size=2**8)
 
     @property
     def components(self) -> Components:
@@ -156,12 +152,11 @@ class Injector(t.Generic[InjectionContext]):
         :param context: Context instance used to gather injection values.
         :return: Partialised function with all dependencies injected.
         """
+        resolutions = self.resolve_function(func)
+        resolved = self._resolved_values(context) if any(x.components for x in resolutions.values()) else None
         return functools.partial(
             func,
-            **{
-                name: await resolution.value(context, cache=self.cache)
-                for name, resolution in self.resolve_function(func).items()
-            },
+            **{name: await resolution.value(context, resolved=resolved) for name, resolution in resolutions.items()},
         )
 
     @t.overload
@@ -204,4 +199,23 @@ class Injector(t.Generic[InjectionContext]):
 
             raise
 
-        return await resolution.value(context, cache=self.cache)
+        return await resolution.value(
+            context, resolved=self._resolved_values(context) if resolution.components else None
+        )
+
+    def _resolved_values(self, context: InjectionContext) -> dict[t.Hashable, t.Any]:
+        """The values resolved for a context, which resolving it adds to.
+
+        Contexts holding the same values share them, so a context is looked up by its content. Hashing it reads every
+        value it holds, so it is hashed once, its hash being what the values are cached under.
+
+        :param context: The context.
+        :return: Values resolved for the context, by what each is cached under.
+        """
+        key = hash(context)
+        held = self.cache.get(key)
+        # Another context holding other values may hash the same, in which case it takes the entry over.
+        if held is None or held[0] != context:
+            held = self.cache[key] = (context, {})
+
+        return held[1]
